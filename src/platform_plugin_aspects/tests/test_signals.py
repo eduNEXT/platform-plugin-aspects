@@ -4,8 +4,10 @@ Tests for signal handlers.
 
 from unittest.mock import ANY, Mock, patch
 
-from django.test import TestCase
+from django.db import transaction
+from django.test import TestCase, override_settings
 
+from platform_plugin_aspects.models import SinkOutbox
 from platform_plugin_aspects.signals import (
     on_catalog_pathway_deleted,
     on_catalog_pathway_saved_txn,
@@ -14,9 +16,13 @@ from platform_plugin_aspects.signals import (
     on_student_competency_course_status_saved_txn,
     on_student_competency_status_saved_txn,
     on_user_retirement,
+    receive_course_enrollment_changed,
     receive_course_publish,
 )
-from platform_plugin_aspects.sinks import CatalogPathwayTombstoneSink
+from platform_plugin_aspects.sinks import (
+    CatalogPathwayTombstoneSink,
+    CourseEnrollmentSink,
+)
 from platform_plugin_aspects.sinks.user_retire_sink import UserRetirementSink
 
 
@@ -160,3 +166,116 @@ class SignalHandlersTestCase(TestCase):
             sink_name=sink.__class__.__name__,
             object_id=str(instance.id),
         )
+
+
+@patch("platform_plugin_aspects.tasks.dump_data_to_clickhouse")
+@patch("platform_plugin_aspects.signals.get_model")
+class CourseEnrollmentReceiverTestCase(TestCase):
+    """
+    Test cases for the course enrollment receiver and the outbox.
+    """
+
+    def setUp(self):
+        self.user = Mock()
+        self.course_id = "course-v1:org+course+run"
+
+    def _mock_enrollment(self, mock_get_model, enrollment_id=42):
+        """
+        Make the enrollment lookup of the receiver return an enrollment with the given id.
+        """
+        mock_get_model.return_value.objects.get.return_value = Mock(id=enrollment_id)
+
+    def _receive(self, outbox=True, sink_enabled=True):
+        """
+        Send the enrollment change to the receiver and run its on_commit callbacks.
+
+        Arguments:
+            outbox: value of the outbox setting of the course enrollment sink.
+            sink_enabled: whether the course enrollment sink is enabled.
+        """
+        with (
+            override_settings(EVENT_SINK_CLICKHOUSE_COURSE_ENROLLMENT_OUTBOX=outbox),
+            patch(
+                "platform_plugin_aspects.signals.CourseEnrollmentSink.is_enabled",
+                return_value=sink_enabled,
+            ),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            receive_course_enrollment_changed(
+                None, user=self.user, course_id=self.course_id
+            )
+
+    def test_outbox_enabled_writes_row_without_celery_task(
+        self, mock_get_model, mock_dump_task
+    ):
+        """
+        Test that, with the outbox enabled, a change writes one outbox row and queues no Celery task.
+        """
+        self._mock_enrollment(mock_get_model, enrollment_id=42)
+
+        self._receive()
+
+        rows = list(
+            SinkOutbox.objects.values(
+                "sink", "object_id", "operation", "attempts", "is_active"
+            )
+        )
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "sink": "course_enrollment",
+                    "object_id": "42",
+                    "operation": "upsert",
+                    "attempts": 0,
+                    "is_active": True,
+                }
+            ],
+        )
+        mock_get_model.return_value.objects.get.assert_called_once_with(
+            user=self.user, course_id=self.course_id
+        )
+        mock_dump_task.delay.assert_not_called()
+
+    def test_outbox_row_is_written_in_the_same_transaction(
+        self, mock_get_model, mock_dump_task
+    ):
+        """
+        Test that the outbox row is written inside the change's transaction and rolled back with it.
+        """
+        self._mock_enrollment(mock_get_model)
+
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                self._receive()
+                self.assertEqual(SinkOutbox.objects.count(), 1)
+                raise RuntimeError("Simulated failure after the enrollment change")
+
+        self.assertEqual(SinkOutbox.objects.count(), 0)
+        mock_dump_task.delay.assert_not_called()
+
+    def test_outbox_disabled_queues_celery_task(self, mock_get_model, mock_dump_task):
+        """
+        Test that, with the outbox disabled, the change is queued to Celery exactly as before.
+        """
+        self._mock_enrollment(mock_get_model, enrollment_id=42)
+
+        self._receive(outbox=False)
+
+        mock_dump_task.delay.assert_called_once_with(
+            sink_module=CourseEnrollmentSink.__module__,
+            sink_name="CourseEnrollmentSink",
+            object_id="42",
+        )
+        self.assertEqual(SinkOutbox.objects.count(), 0)
+
+    def test_disabled_sink_writes_nothing(self, mock_get_model, mock_dump_task):
+        """
+        Test that, with the sink turned off, nothing is written to the outbox and no Celery task is queued.
+        """
+        self._mock_enrollment(mock_get_model)
+
+        self._receive(sink_enabled=False)
+
+        self.assertEqual(SinkOutbox.objects.count(), 0)
+        mock_dump_task.delay.assert_not_called()

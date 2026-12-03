@@ -1,10 +1,11 @@
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 from django.test import TestCase
 
 from platform_plugin_aspects.sinks.serializers import (
+    TIME_LAST_DUMPED_CONTEXT_KEY,
     BaseSinkSerializer,
     CatalogPathwaySerializer,
     CourseOverviewSerializer,
@@ -33,6 +34,39 @@ class TestBaseSinkSerializer(TestCase):
             list(self.serializer.to_representation({}).keys()),
             ["dump_id", "time_last_dumped"],
         )
+
+    def test_time_last_dumped_from_context(self):
+        """
+        Test that time_last_dumped uses the value given in the context for the serialized record.
+        """
+        recorded_at = datetime(2026, 1, 15, 10, 30, 0, 123456, tzinfo=timezone.utc)
+        serializer = BaseSinkSerializer(
+            context={TIME_LAST_DUMPED_CONTEXT_KEY: {"42": recorded_at}}
+        )
+
+        data = serializer.to_representation(Mock(pk=42))
+
+        self.assertEqual(data["time_last_dumped"], recorded_at)
+        self.assertEqual(
+            str(data["time_last_dumped"]), "2026-01-15 10:30:00.123456+00:00"
+        )
+
+    @patch("platform_plugin_aspects.sinks.serializers.timezone.now")
+    def test_time_last_dumped_falls_back_to_now(self, mock_now):
+        """
+        Test that time_last_dumped uses the current time when the context has no value for the record.
+        """
+        now = datetime(2026, 2, 1, 8, 0, 0, tzinfo=timezone.utc)
+        mock_now.return_value = now
+        recorded_at = datetime(2026, 1, 15, 10, 30, 0, tzinfo=timezone.utc)
+
+        without_context = BaseSinkSerializer().to_representation(Mock(pk=42))
+        other_record = BaseSinkSerializer(
+            context={TIME_LAST_DUMPED_CONTEXT_KEY: {"7": recorded_at}}
+        ).to_representation(Mock(pk=42))
+
+        self.assertEqual(without_context["time_last_dumped"], now)
+        self.assertEqual(other_record["time_last_dumped"], now)
 
 
 class TestCourseOverviewSerializer(TestCase):
