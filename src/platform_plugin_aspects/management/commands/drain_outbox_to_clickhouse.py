@@ -12,7 +12,8 @@ Example usages:
 
 import logging
 
-from django.core.management.base import BaseCommand
+import requests
+from django.core.management.base import BaseCommand, CommandError
 
 from platform_plugin_aspects.outbox import DEFAULT_BATCH_SIZE, drain_outbox
 
@@ -43,7 +44,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        sent_row_count = drain_outbox(
-            sink_model=options["sink"], batch_size=options["batch_size"]
-        )
+        try:
+            sent_row_count = drain_outbox(
+                sink_model=options["sink"], batch_size=options["batch_size"]
+            )
+        except requests.exceptions.RequestException as error:
+            raise CommandError(
+                f"Sending the outbox to ClickHouse failed: {error}"
+            ) from error
         log.info(f"Sent {sent_row_count} outbox rows to ClickHouse")
