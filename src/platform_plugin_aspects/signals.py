@@ -7,6 +7,7 @@ from django.db.models.signals import post_delete, post_save
 from django.dispatch import Signal, receiver
 from opaque_keys import InvalidKeyError
 
+from platform_plugin_aspects.models import SinkOutbox
 from platform_plugin_aspects.sinks import (
     CatalogPathwaySink,
     CatalogPathwayTombstoneSink,
@@ -44,19 +45,41 @@ def receive_course_publish(  # pylint: disable=unused-argument  # pragma: no cov
     dump_course_to_clickhouse.delay(str(course_key))
 
 
-def receive_course_enrollment_changed(  # pylint: disable=unused-argument  # pragma: no cover
+def _get_course_enrollment(user, course_id):
+    """
+    Return the enrollment of the user in the course.
+    """
+    CourseEnrollment = get_model("course_enrollment")
+    return CourseEnrollment.objects.get(user=user, course_id=course_id)
+
+
+def receive_course_enrollment_changed(  # pylint: disable=unused-argument
     sender, **kwargs
 ):
     """
-    Receives ENROLL_STATUS_CHANGE signal and queues the dump job.
+    Receives ENROLL_STATUS_CHANGE signal and records the change for ClickHouse.
 
-    Handles the course enrollment dumping in the middle of a transaction.
-    If this gets fired before the transaction commits, the task may try to query
-    an id that doesn't exist yet and throw an error. This should postpone
-    queuing the Celery task until after the transaction is committed.
+    - If the sink is turned off, nothing is done.
+    - If the sink uses the outbox, a row is written to the outbox inside the
+      current transaction, so it is committed or rolled back with the change.
+    - Otherwise, the dump job is queued in Celery once the transaction commits.
+      If this gets fired before the transaction commits, the task may try to
+      query an id that doesn't exist yet and throw an error.
     """
+    if not CourseEnrollmentSink.is_enabled():
+        return
 
-    def on_course_enrollment_changed(**kwargs):
+    user = kwargs.get("user")
+    course_id = kwargs.get("course_id")
+
+    if CourseEnrollmentSink.is_outbox_enabled():
+        instance = _get_course_enrollment(user, course_id)
+        SinkOutbox.objects.create(
+            sink=CourseEnrollmentSink.model, object_id=str(instance.id)
+        )
+        return
+
+    def on_course_enrollment_changed():
         """
         Queues the CourseEnrollment dump job when the parent transaction is committed.
         """
@@ -64,10 +87,7 @@ def receive_course_enrollment_changed(  # pylint: disable=unused-argument  # pra
             dump_data_to_clickhouse,
         )
 
-        user = kwargs.get("user")
-        course_id = kwargs.get("course_id")
-        CourseEnrollment = get_model("course_enrollment")
-        instance = CourseEnrollment.objects.get(user=user, course_id=course_id)
+        instance = _get_course_enrollment(user, course_id)
 
         sink = CourseEnrollmentSink(None, None)
         dump_data_to_clickhouse.delay(
@@ -76,7 +96,7 @@ def receive_course_enrollment_changed(  # pylint: disable=unused-argument  # pra
             object_id=str(instance.id),
         )
 
-    transaction.on_commit(lambda: on_course_enrollment_changed(**kwargs))
+    transaction.on_commit(on_course_enrollment_changed)
 
 
 def on_user_profile_updated_txn(*args, **kwargs):

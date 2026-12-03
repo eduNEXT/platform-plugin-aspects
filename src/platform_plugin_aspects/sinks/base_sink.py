@@ -343,11 +343,7 @@ class ModelBaseSink(BaseSink):
         """
         Return True if the sink is enabled, False otherwise
         """
-        enabled_settings = getattr(
-            settings,
-            f"{WAFFLE_FLAG_NAMESPACE.upper()}_{cls.model.upper()}_ENABLED",
-            False,
-        )
+        enabled_settings = cls._get_model_setting("ENABLED")
         # .. toggle_name: event_sink_clickhouse.model.enabled
         # .. toggle_implementation: WaffleFlag
         # .. toggle_default: False
@@ -368,6 +364,32 @@ class ModelBaseSink(BaseSink):
             enabled = False
 
         return enabled
+
+    @classmethod
+    def is_outbox_enabled(cls):
+        """
+        Return True if changes of this sink must be written to the outbox instead of queuing a Celery task.
+        """
+        # .. toggle_name: EVENT_SINK_CLICKHOUSE_<MODEL>_OUTBOX
+        # .. toggle_implementation: DjangoSetting
+        # .. toggle_default: False
+        # .. toggle_description: When True, changes of the model are written to the
+        #   outbox table and sent to ClickHouse in batches instead of queuing one
+        #   Celery task per change.
+        # .. toggle_use_cases: open_edx
+        # .. toggle_creation_date: 2026-12-02
+        return bool(cls._get_model_setting("OUTBOX"))
+
+    @classmethod
+    def _get_model_setting(cls, suffix):
+        """
+        Return the EVENT_SINK_CLICKHOUSE_<MODEL>_<suffix> setting of this sink, False if unset.
+        """
+        return getattr(
+            settings,
+            f"{WAFFLE_FLAG_NAMESPACE.upper()}_{cls.model.upper()}_{suffix}",
+            False,
+        )
 
     @classmethod
     def get_sink_by_model_name(cls, model):

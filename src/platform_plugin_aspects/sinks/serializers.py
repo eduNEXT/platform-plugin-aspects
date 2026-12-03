@@ -40,6 +40,11 @@ class DateTimeJSONEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
+# Serializer context key that maps a record's primary key (as a string) to the
+# time_last_dumped to send for it, instead of the current time.
+TIME_LAST_DUMPED_CONTEXT_KEY = "time_last_dumped_by_id"
+
+
 class BaseSinkSerializer(serializers.Serializer):  # pylint: disable=abstract-method
     """Base sink serializer for ClickHouse."""
 
@@ -58,8 +63,17 @@ class BaseSinkSerializer(serializers.Serializer):  # pylint: disable=abstract-me
         """Return a unique ID for the dump."""
         return uuid.uuid4()
 
-    def get_time_last_dumped(self, instance):  # pylint: disable=unused-argument
-        """Return the timestamp for the dump."""
+    def get_time_last_dumped(self, instance):
+        """
+        Return the timestamp for the dump.
+
+        When the context maps the record's primary key to a time (the time the
+        change was recorded in the outbox), that time is used; otherwise, the
+        current time.
+        """
+        recorded_times = self.context.get(TIME_LAST_DUMPED_CONTEXT_KEY)
+        if recorded_times and str(instance.pk) in recorded_times:
+            return recorded_times[str(instance.pk)]
         return timezone.now()
 
 

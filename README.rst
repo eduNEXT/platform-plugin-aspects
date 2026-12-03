@@ -235,6 +235,11 @@ Event Sink Configuration
   - ``module`` - The module path of the model.
   - ``model`` - The model class name.
 
+- ``EVENT_SINK_CLICKHOUSE_{{model_name}}_OUTBOX`` - When ``True``, changes of an enabled sink are
+  written to an outbox table in the same database transaction as the change, instead of queuing
+  one Celery task per change. Defaults to ``False``. Only the ``course_enrollment`` sink supports
+  it for now.
+
 Event Sinks are disabled by default from this repository, but enabled in the Aspects Tutor
 plugin (tutor-contrib-aspects). If not using the Tutor plugin you will need to enable the
 following waffle flags: ``event_sink_clickhouse.{{model_name}}.enabled``, where model_name
