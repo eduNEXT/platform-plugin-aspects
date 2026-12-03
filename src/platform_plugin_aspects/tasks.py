@@ -9,6 +9,8 @@ from celery import shared_task
 from edx_django_utils.monitoring import set_code_owner_attribute
 from opaque_keys.edx.keys import CourseKey
 
+from platform_plugin_aspects.models import SinkOutbox
+from platform_plugin_aspects.outbox import send_outbox
 from platform_plugin_aspects.sinks import CourseOverviewSink
 from platform_plugin_aspects.utils import get_ccx_courses
 
@@ -62,3 +64,21 @@ def dump_data_to_clickhouse(
         return "Dumped"
 
     return "Disabled"
+
+
+@shared_task
+@set_code_owner_attribute
+def send_outbox_to_clickhouse(row_ids):
+    """
+    Send the given outbox rows to ClickHouse, inactive ones included.
+
+    Queued by the outbox admin "Send now" action. The rows are sent in batches, like
+    the drain command. Rows that are no longer in the outbox (already sent) are ignored.
+
+    Arguments:
+        row_ids: ids of the SinkOutbox rows to send.
+
+    Returns:
+        The number of outbox rows sent and deleted.
+    """
+    return send_outbox(SinkOutbox.objects.filter(id__in=row_ids))

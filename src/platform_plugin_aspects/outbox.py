@@ -31,7 +31,18 @@ LAST_ERROR_MAX_LENGTH = 2000
 
 def drain_outbox(sink_model=None, batch_size=DEFAULT_BATCH_SIZE):
     """
-    Send the active outbox rows to ClickHouse and delete the ones it confirmed.
+    Send the active outbox rows to ClickHouse with `send_outbox`, which documents the arguments and errors.
+    """
+    return send_outbox(
+        SinkOutbox.objects.filter(is_active=True),
+        sink_model=sink_model,
+        batch_size=batch_size,
+    )
+
+
+def send_outbox(outbox_rows, sink_model=None, batch_size=DEFAULT_BATCH_SIZE):
+    """
+    Send the given outbox rows to ClickHouse and delete the ones it confirmed.
 
     Rows are read per sink in batches of `batch_size` rows, with one insert per batch.
     Several rows of the same record are sent once, with the current state of the
@@ -39,7 +50,8 @@ def drain_outbox(sink_model=None, batch_size=DEFAULT_BATCH_SIZE):
     disabled sinks are left untouched.
 
     Arguments:
-        sink_model: model name of the sink to process (e.g. "course_enrollment"); all sinks if None.
+        outbox_rows: queryset of the SinkOutbox rows to send.
+        sink_model: model name of the sink to process; all sinks of `outbox_rows` if None.
         batch_size: number of outbox rows read and sent per insert.
 
     Returns:
@@ -49,16 +61,15 @@ def drain_outbox(sink_model=None, batch_size=DEFAULT_BATCH_SIZE):
         The ClickHouse error of the first batch that could not be sent, after
         recording it on the rows of that batch.
     """
-    active_rows = SinkOutbox.objects.filter(is_active=True)
     if sink_model:
         sink_models = [sink_model]
     else:
-        sink_models = sorted(set(active_rows.values_list("sink", flat=True)))
+        sink_models = sorted(set(outbox_rows.values_list("sink", flat=True)))
 
     sent_row_count = 0
     for Sink in _get_enabled_sinks(sink_models):
         sent_row_count += _send_in_batches(
-            Sink, active_rows.filter(sink=Sink.model), batch_size
+            Sink, outbox_rows.filter(sink=Sink.model), batch_size
         )
     return sent_row_count
 
