@@ -104,6 +104,17 @@ In addition to being an event listener, this package provides the following comm
   that you don't need to get shell on a container to execute this command. More information on
   that can be found in the `Aspects backfill documentation`_.
 
+- ``drain_outbox_to_clickhouse`` - This command sends the changes stored in the outbox (see
+  ``EVENT_SINK_CLICKHOUSE_{{model_name}}_OUTBOX``) to ClickHouse in batches, then exits. Several
+  changes of the same record are sent once, with its current state, and the outbox rows confirmed
+  by ClickHouse are deleted. Run it periodically (e.g. with a cron job) to keep ClickHouse up to
+  date. Examples:
+
+  .. code-block:: bash
+
+    python manage.py lms drain_outbox_to_clickhouse
+    python manage.py lms drain_outbox_to_clickhouse --sink course_enrollment --batch_size 500
+
 - ``load_test_tracking_events`` - This command allows loading test tracking events into
   ClickHouse. This is useful for testing the ClickHouse connection to measure the performance of the
   different data pipelines, such as Vector, Event Bus (Redis and Kafka), and Celery.
@@ -237,8 +248,9 @@ Event Sink Configuration
 
 - ``EVENT_SINK_CLICKHOUSE_{{model_name}}_OUTBOX`` - When ``True``, changes of an enabled sink are
   written to an outbox table in the same database transaction as the change, instead of queuing
-  one Celery task per change. Defaults to ``False``. Only the ``course_enrollment`` sink supports
-  it for now.
+  one Celery task per change. The outbox is sent to ClickHouse in batches by the
+  ``drain_outbox_to_clickhouse`` command. Defaults to ``False``. Only the ``course_enrollment``
+  sink supports it for now.
 
 Event Sinks are disabled by default from this repository, but enabled in the Aspects Tutor
 plugin (tutor-contrib-aspects). If not using the Tutor plugin you will need to enable the
