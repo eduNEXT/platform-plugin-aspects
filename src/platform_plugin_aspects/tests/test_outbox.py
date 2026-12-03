@@ -17,7 +17,7 @@ from django.test import TestCase, override_settings
 from django_mock_queries.query import MockSet
 
 from platform_plugin_aspects.models import SinkOutbox
-from platform_plugin_aspects.outbox import drain_outbox
+from platform_plugin_aspects.outbox import drain_outbox, send_outbox
 from platform_plugin_aspects.sinks import CourseEnrollmentSink
 from platform_plugin_aspects.sinks.serializers import CourseEnrollmentSerializer
 from test_utils.helpers import (
@@ -410,3 +410,20 @@ class DrainOutboxTestCase(TestCase):
                 drain_outbox(batch_size=1000)
 
         self.assert_row_untouched(row)
+
+    @responses.activate
+    def test_send_outbox_sends_the_given_rows_including_inactive(self, *_mocks):
+        """
+        Test that the given rows are sent even when inactive, and a still-missing record deactivates its row again.
+        """
+        insert = mock_enrollment_insert()
+        inactive = add_outbox_row("42", outbox_time(0), is_active=False)
+        missing = add_outbox_row("99", outbox_time(1), is_active=False, attempts=1)
+        not_given = add_outbox_row("63", outbox_time(2))
+
+        sent = send_outbox(SinkOutbox.objects.filter(id__in=[inactive.pk, missing.pk]))
+
+        self.assert_sent(insert, ["42"])
+        self.assertEqual(sent, 1)
+        self.assertEqual(outbox_row_ids(), [missing.pk, not_given.pk])
+        self.assert_row_failed(missing, "does not exist", attempts=2, is_active=False)
