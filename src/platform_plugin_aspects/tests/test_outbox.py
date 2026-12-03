@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+import requests
 import responses
 from django.contrib.auth import get_user_model
 from django.db import models
@@ -50,14 +51,29 @@ class FakeCourseEnrollment(models.Model):
         managed = False
 
 
-def make_enrollment(enrollment_id, username, is_active=True, mode="audit"):
+class BrokenCourseKey:
+    """
+    Course key that cannot be turned into a string, to make serialization fail.
+    """
+
+    def __str__(self):
+        raise ValueError("bad course key")
+
+
+def make_enrollment(
+    enrollment_id,
+    username,
+    is_active=True,
+    mode="audit",
+    course_id="course-v1:org+course+run",
+):
     """
     Build an in-memory enrollment.
     """
     return FakeCourseEnrollment(
         id=enrollment_id,
         user=User(id=enrollment_id + 1000, username=username),
-        course_id="course-v1:org+course+run",
+        course_id=course_id,
         created=datetime(2024, 5, 6, 7, 8, 9, tzinfo=timezone.utc),
         is_active=is_active,
         mode=mode,
@@ -125,6 +141,7 @@ class DrainOutboxTestCase(TestCase):
             42: make_enrollment(42, "learner42"),
             57: make_enrollment(57, "learner57", is_active=False, mode="verified"),
             63: make_enrollment(63, "learner63"),
+            70: make_enrollment(70, "learner70", course_id=BrokenCourseKey()),
         }
         queryset_patcher = patch.object(
             CourseEnrollmentSink,
@@ -133,6 +150,26 @@ class DrainOutboxTestCase(TestCase):
         )
         queryset_patcher.start()
         self.addCleanup(queryset_patcher.stop)
+
+    def assert_row_untouched(self, row):
+        """
+        Assert that the outbox row is still active and has no failed attempt.
+        """
+        row.refresh_from_db()
+        self.assertTrue(row.is_active)
+        self.assertEqual(row.attempts, 0)
+        self.assertIsNone(row.last_error)
+        self.assertIsNone(row.last_attempt_at)
+
+    def assert_row_failed(self, row, error, attempts=1, is_active=True):
+        """
+        Assert that the outbox row recorded its failed attempts and last error.
+        """
+        row.refresh_from_db()
+        self.assertEqual(row.is_active, is_active)
+        self.assertEqual(row.attempts, attempts)
+        self.assertIn(error, row.last_error)
+        self.assertEqual(row.last_attempt_at, NOW)
 
     def assert_sent(self, insert, *batches):
         """
@@ -262,3 +299,114 @@ class DrainOutboxTestCase(TestCase):
             [row[8] for row in csv_rows(insert.calls[0])],
             ["2026-02-01 08:00:00+00:00", "2026-02-01 08:00:00+00:00"],
         )
+
+    @responses.activate
+    def test_clickhouse_error_keeps_rows_and_stops_the_run(self, *_mocks):
+        """
+        Test that a ClickHouse error keeps the batch in the outbox with its attempt and error, and stops the run.
+        """
+        failing = responses.post(CLICKHOUSE_URL, status=500)
+        first = add_outbox_row("42", outbox_time(0))
+        second = add_outbox_row("57", outbox_time(1))
+
+        with self.assertRaises(requests.exceptions.HTTPError):
+            drain_outbox(batch_size=1)
+
+        self.assert_row_failed(first, "500")
+        self.assert_row_untouched(second)
+        self.assert_sent(failing, ["42"])
+
+    @responses.activate
+    def test_connection_error_counts_every_attempt_and_sends_later(self, *_mocks):
+        """
+        Test that every failed attempt is counted and the rows are sent once ClickHouse answers again.
+        """
+        down = responses.post(
+            CLICKHOUSE_URL,
+            body=requests.exceptions.ConnectionError("ClickHouse is down"),
+        )
+        row = add_outbox_row("42", outbox_time(0))
+
+        for _ in range(2):
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                drain_outbox(batch_size=1000)
+
+        self.assert_row_failed(row, "ClickHouse is down", attempts=2)
+
+        responses.remove(down)
+        insert = mock_enrollment_insert()
+
+        sent = drain_outbox(batch_size=1000)
+
+        self.assert_sent(insert, ["42"])
+        self.assertEqual(SinkOutbox.objects.count(), 0)
+        self.assertEqual(sent, 1)
+
+    @responses.activate
+    def test_missing_record_deactivates_the_row(self, *_mocks):
+        """
+        Test that a row whose enrollment no longer exists is deactivated with an error and not processed again.
+        """
+        insert = mock_enrollment_insert()
+        add_outbox_row("42", outbox_time(0))
+        missing = add_outbox_row("99", outbox_time(1))
+
+        sent = drain_outbox(batch_size=1000)
+
+        self.assert_sent(insert, ["42"])
+        self.assertEqual(sent, 1)
+        self.assert_row_failed(missing, "does not exist", is_active=False)
+
+        sent_again = drain_outbox(batch_size=1000)
+
+        self.assertEqual(sent_again, 0)
+        self.assert_sent(insert, ["42"])
+        missing.refresh_from_db()
+        self.assertEqual(missing.attempts, 1)
+
+    @responses.activate
+    def test_serialization_error_is_isolated(self, *_mocks):
+        """
+        Test that a record that fails to serialize keeps its row with the error, and the rest of the batch is sent.
+        """
+        insert = mock_enrollment_insert()
+        add_outbox_row("42", outbox_time(0))
+        broken_row = add_outbox_row("70", outbox_time(1))
+        add_outbox_row("63", outbox_time(2))
+
+        sent = drain_outbox(batch_size=1000)
+
+        self.assert_sent(insert, ["42", "63"])
+        self.assertEqual(sent, 2)
+        self.assertEqual(outbox_row_ids(), [broken_row.pk])
+        self.assert_row_failed(broken_row, "bad course key")
+
+    @responses.activate
+    @override_settings(EVENT_SINK_CLICKHOUSE_COURSE_ENROLLMENT_ENABLED=False)
+    def test_turned_off_sink_rows_are_untouched(self, *_mocks):
+        """
+        Test that rows of a sink turned off after they were written are not sent, deleted or counted.
+        """
+        insert = mock_any_insert()
+        row = add_outbox_row("42", outbox_time(0))
+
+        sent = drain_outbox(batch_size=1000)
+
+        self.assert_sent(insert)
+        self.assertEqual(sent, 0)
+        self.assert_row_untouched(row)
+
+    @responses.activate
+    def test_other_errors_are_not_recorded_as_clickhouse_failures(self, *_mocks):
+        """
+        Test that an error that does not come from ClickHouse is raised without touching the rows.
+        """
+        row = add_outbox_row("42", outbox_time(0))
+
+        with patch.object(
+            CourseEnrollmentSink, "send_item", side_effect=ValueError("bad row")
+        ):
+            with self.assertRaises(ValueError):
+                drain_outbox(batch_size=1000)
+
+        self.assert_row_untouched(row)

@@ -28,6 +28,7 @@ INSTALLED_APPS = (
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
+    "waffle",
     "platform_plugin_aspects",
 )
 

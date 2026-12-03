@@ -4,7 +4,8 @@ Tests for the drain_outbox_to_clickhouse management command.
 
 from unittest.mock import patch
 
-from django.core.management import call_command
+import requests
+from django.core.management import CommandError, call_command
 from django.test import TestCase
 
 COMMAND_MODULE = (
@@ -42,3 +43,24 @@ class DrainOutboxCommandTestCase(TestCase):
         call_command("drain_outbox_to_clickhouse")
 
         mock_drain_outbox.assert_called_once_with(sink_model=None, batch_size=1000)
+
+    @patch(
+        f"{COMMAND_MODULE}.drain_outbox",
+        side_effect=requests.exceptions.ConnectionError("ClickHouse is down"),
+    )
+    def test_fails_when_clickhouse_fails(self, _mock_drain_outbox):
+        """
+        Test that the command exits with an error when ClickHouse fails.
+        """
+        with self.assertRaises(CommandError):
+            call_command("drain_outbox_to_clickhouse")
+
+    @patch(f"{COMMAND_MODULE}.drain_outbox", side_effect=ValueError("bad id"))
+    def test_other_errors_are_not_reported_as_clickhouse_failures(
+        self, _mock_drain_outbox
+    ):
+        """
+        Test that an error that does not come from ClickHouse is raised as is.
+        """
+        with self.assertRaises(ValueError):
+            call_command("drain_outbox_to_clickhouse")
