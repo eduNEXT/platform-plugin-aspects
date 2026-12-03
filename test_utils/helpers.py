@@ -14,6 +14,8 @@ from unittest.mock import MagicMock, Mock
 from opaque_keys.edx.keys import CourseKey
 from opaque_keys.edx.locator import BlockUsageLocator
 
+from platform_plugin_aspects.models import SinkOutbox
+
 ORIG_IMPORT = __import__
 ORG = "testorg"
 COURSE = "testcourse"
@@ -187,22 +189,44 @@ def mock_detached_xblock_types():
     return {"static_tab", "about", "course_info"}
 
 
+def clickhouse_insert_params(table):
+    """
+    Get the params of a CSV insert into the given ClickHouse table.
+    """
+    return {
+        "input_format_allow_errors_num": 1,
+        "input_format_allow_errors_ratio": 0.1,
+        "query": f"INSERT INTO cool_data.{table} FORMAT CSV",
+    }
+
+
 def get_clickhouse_http_params():
     """
     Get the params used in ClickHouse queries.
     """
-    overview_params = {
-        "input_format_allow_errors_num": 1,
-        "input_format_allow_errors_ratio": 0.1,
-        "query": "INSERT INTO cool_data.course_overviews FORMAT CSV",
-    }
-    blocks_params = {
-        "input_format_allow_errors_num": 1,
-        "input_format_allow_errors_ratio": 0.1,
-        "query": "INSERT INTO cool_data.course_blocks FORMAT CSV",
-    }
+    return (
+        clickhouse_insert_params("course_overviews"),
+        clickhouse_insert_params("course_blocks"),
+    )
 
-    return overview_params, blocks_params
+
+def add_outbox_row(object_id, created=None, sink="course_enrollment", **fields):
+    """
+    Add an outbox row, optionally with a known creation time.
+    """
+    row = SinkOutbox.objects.create(sink=sink, object_id=object_id, **fields)
+    if created:
+        SinkOutbox.objects.filter(pk=row.pk).update(created=created)
+    return row
+
+
+def outbox_row_ids(outbox_rows=None):
+    """
+    Return the sorted ids of the given outbox rows queryset, or of the whole outbox.
+    """
+    if outbox_rows is None:
+        outbox_rows = SinkOutbox.objects.all()
+    return sorted(outbox_rows.values_list("pk", flat=True))
 
 
 def course_factory():
